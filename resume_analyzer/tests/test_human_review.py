@@ -1,253 +1,197 @@
 
-from langgraph.types import Command
+"""Human review, deterministic rescoring, and edit proposal tests.
 
-from resume_analyzer.graph import review_graph
-from resume_analyzer.schemas import ResumeSuggestions
+These tests do not call Groq or execute the complete LangGraph
+workflow. They test the underlying business logic directly.
+"""
+
+import pytest
+
+from resume_analyzer.schemas import (
+    HumanReview,
+    JobDescriptionData,
+    JobRequirement,
+    RequirementMatch,
+    RequirementReview,
+    ResumeSuggestion,
+    ResumeSuggestions,
+)
+from resume_analyzer.human_review import apply_human_review
+from resume_analyzer.scoring import calculate_match_score
 from resume_analyzer.edit_proposals import generate_edit_proposals
 
-# Unique thread ID for this test
-config = {"configurable": {"thread_id": "stage4-test-001"}}
 
-# ==========================================
-# TEST DATA
-# ==========================================
+@pytest.fixture
+def sample_state():
+    resume = (
+        "Python developer with experience building "
+        "FastAPI applications."
+    )
 
-resume = """
-Python developer with experience building FastAPI applications.
-"""
+    jd = JobDescriptionData(
+        job_title="Backend Python Developer",
+        company=None,
+        requirements=[
+            JobRequirement(
+                requirement_id="REQ_001",
+                description="Proficiency in Python",
+                category="technical_skill",
+                importance="required",
+                is_hard_requirement=True,
+            ),
+            JobRequirement(
+                requirement_id="REQ_002",
+                description="Experience with FastAPI",
+                category="technical_skill",
+                importance="required",
+                is_hard_requirement=False,
+            ),
+        ],
+    )
 
-job_description = """
-Required Qualifications:
-- Proficiency in Python.
-- Experience building REST APIs using FastAPI.
-"""
+    matches = [
+        RequirementMatch(
+            requirement_id="REQ_001",
+            status="met",
+            evidence="Python developer",
+            match_type="exact",
+            explanation="Python experience is documented.",
+        ),
+        RequirementMatch(
+            requirement_id="REQ_002",
+            status="met",
+            evidence="FastAPI applications",
+            match_type="exact",
+            explanation="FastAPI experience is documented.",
+        ),
+    ]
 
-# ==========================================
-# TEST 1 — RUN WORKFLOW UNTIL INTERRUPT
-# ==========================================
+    review = HumanReview(
+        reviews=[
+            RequirementReview(
+                requirement_id="REQ_001",
+                decision="correct",
+                corrected_status="not_met",
+                reason="User corrected this requirement.",
+            )
+        ],
+        additional_information=[],
+        approved_for_optimization=False,
+    )
 
-result = review_graph.invoke(
-    {
+    return {
         "resume": resume,
-        "job_description": """
-                            Position: Backend Python Developer
-
-                            Minimum Qualifications:
-                            - Must have proficiency in Python.
-                            - Must have experience developing REST APIs using FastAPI.
-
-                            Strict Eligibility Requirements:
-                            - Python proficiency is a non-negotiable requirement.
-                            - Candidates without Python proficiency are ineligible.
-                            """,
-    },
-    config=config,
-)
-
-assert "__interrupt__" in result
-print("\n--- REQUIREMENT DEBUG ---")
-
-for req in result["jd_requirements"].requirements:
-    match = next(
-        m for m in result["requirement_matches"]
-        if m.requirement_id == req.requirement_id
-    )
-
-    print(
-        "ID:", req.requirement_id,
-        "| Importance:", req.importance,
-        "| Hard:", req.is_hard_requirement,
-        "| Status:", match.status
-    )
-
-# Find a hard requirement initially classified as met
-hard_requirement = next(
-    (
-        req
-        for req in result["jd_requirements"].requirements
-        if req.is_hard_requirement
-        and any(
-            match.requirement_id == req.requirement_id
-            and match.status == "met"
-            for match in result["requirement_matches"]
-        )
-    ),
-    None,
-)
-
-assert hard_requirement is not None, (
-    "Test requires a hard requirement initially classified as met"
-)
-
-target_id = hard_requirement.requirement_id
-target_description = hard_requirement.description
-
-original_match = next(
-    match
-    for match in result["requirement_matches"]
-    if match.requirement_id == target_id
-)
-
-original_status = original_match.status
-original_score = result["match_score"]
-original_hard_gaps = result["hard_gaps"].copy()
-
-print("Testing requirement:", target_id)
-print("Requirement:", target_description)
-print("Original status:", original_status)
-print("Original score:", original_score)
-print("PASS: Workflow paused for human review")
+        "job_description": "Python and FastAPI required",
+        "jd_requirements": jd,
+        "requirement_matches": matches,
+        "human_review": review,
+    }
 
 
-# ==========================================
-# TEST 2 — RESUME WITH USER CORRECTION
-# ==========================================
+def test_initial_score(sample_state):
+    score = calculate_match_score(sample_state)
 
-result = review_graph.invoke(
-    Command(
-        resume={
-            "reviews": [
-                {
-                    "requirement_id": target_id,
-                    "decision": "correct",
-                    "corrected_status": "not_met",
-                }
-            ],
-            "approved_for_optimization": False,
-        }
-    ),
-    config=config,
-)
-
-# Verify graph completed
-snapshot = review_graph.get_state(config)
-
-assert snapshot.next == (), (
-    f"Workflow did not finish. Pending nodes: {snapshot.next}"
-)
-
-# Verify human review was stored
-assert result["review_completed"] is True
-
-assert (
-    result["human_review"].reviews[0].requirement_id
-    == target_id
-)
-
-assert (
-    result["human_review"].reviews[0].corrected_status
-    == "not_met"
-)
-
-print("PASS: Human review stored successfully")
+    assert score["match_score"] == 100.0
+    assert score["hard_gaps"] == []
 
 
-# ==========================================
-# TEST 3 — VERIFY CORRECTION WAS APPLIED
-# ==========================================
+def test_human_correction_applied(sample_state):
+    result = apply_human_review(sample_state)
 
-corrected_match = next(
-    match
-    for match in result["requirement_matches"]
-    if match.requirement_id == target_id
-)
+    corrected = result["requirement_matches"]
 
-corrected_status = corrected_match.status
-
-print("Corrected status:", corrected_status)
-
-assert corrected_status == "not_met"
-
-assert original_status != corrected_status, (
-    "Correction failed: original and corrected "
-    "statuses are identical."
-)
-
-print("PASS: User correction applied successfully")
+    assert corrected[0].status == "not_met"
+    assert corrected[1].status == "met"
 
 
-# ==========================================
-# TEST 4 — VERIFY DETERMINISTIC RESCORING
-# ==========================================
+def test_original_matches_not_mutated(sample_state):
+    original_matches = sample_state["requirement_matches"]
 
-updated_score = result["match_score"]
-updated_hard_gaps = result["hard_gaps"]
+    apply_human_review(sample_state)
 
-print("Original score:", original_score)
-print("Updated score:", updated_score)
-
-assert updated_score < original_score, (
-    "Score did not decrease after changing "
-    "a met requirement to not_met."
-)
-
-print("PASS: Match score recalculated successfully")
+    assert original_matches[0].status == "met"
+    assert original_matches[1].status == "met"
 
 
-# ==========================================
-# TEST 5 — VERIFY HARD GAP UPDATE
-# ==========================================
+def test_score_decreases_after_correction(sample_state):
+    original_score = calculate_match_score(sample_state)
 
-print("Original hard gaps:", original_hard_gaps)
-print("Updated hard gaps:", updated_hard_gaps)
+    correction = apply_human_review(sample_state)
 
-assert target_description not in original_hard_gaps, (
-    "Target requirement was already a hard gap "
-    "before correction."
-)
+    updated_state = {
+        **sample_state,
+        **correction,
+    }
 
-assert target_description in updated_hard_gaps, (
-    f"Hard requirement {target_id} was not "
-    "added to hard_gaps."
-)
+    updated_score = calculate_match_score(updated_state)
 
-print("PASS: Hard gap updated successfully")
-
-
-# ==========================================
-# FINAL RESULT
-# ==========================================
-
-print("\nStage 4D human review and rescoring tests passed")
-
-# ==========================================
-# TEST 6 — OPTIMIZATION ENABLED
-# ==========================================
-
-from resume_analyzer.schemas import ResumeSuggestions
-
-# TEST 6 — OPTIMIZATION DISABLED
-
-assert "resume_suggestions" not in result, (
-    "Suggestions were generated despite optimization being disabled"
-)
-
-print("PASS: Optimization correctly skipped")
-
-# ==========================================
-# TEST 7 — EDIT PROPOSAL GENERATION
-# ==========================================
-
-proposal_result = generate_edit_proposals(result)
-proposals = proposal_result["edit_proposals"]
-
-print("\n--- EDIT PROPOSALS ---")
-print("Proposals generated:", len(proposals))
-
-for proposal in proposals:
     assert (
-        resume[proposal.start_index:proposal.end_index]
+        updated_score["match_score"]
+        < original_score["match_score"]
+    )
+
+    assert updated_score["match_score"] == 50.0
+
+
+def test_hard_gap_updated(sample_state):
+    correction = apply_human_review(sample_state)
+
+    updated_state = {
+        **sample_state,
+        **correction,
+    }
+
+    result = calculate_match_score(updated_state)
+
+    assert "Proficiency in Python" in result["hard_gaps"]
+
+
+def test_optimization_disabled(sample_state):
+    review = sample_state["human_review"]
+
+    assert review.approved_for_optimization is False
+
+    # The deterministic review stage should not
+    # generate optimization suggestions.
+    result = apply_human_review(sample_state)
+
+    assert "resume_suggestions" not in result
+
+
+def test_edit_proposal_source_positions(sample_state):
+    state = {
+        **sample_state,
+        "resume_suggestions": ResumeSuggestions(
+            suggestions=[
+                ResumeSuggestion(
+                    requirement_id="REQ_002",
+                    section="summary",
+                    action="rewrite",
+                    priority="high",
+                    current_text="FastAPI applications",
+                    suggested_text=(
+                        "REST APIs using FastAPI"
+                    ),
+                    reason="Improves clarity.",
+                )
+            ]
+        ),
+    }
+
+    result = generate_edit_proposals(state)
+    proposals = result["edit_proposals"]
+
+    assert len(proposals) == 1
+
+    proposal = proposals[0]
+
+    assert (
+        sample_state["resume"][
+            proposal.start_index:proposal.end_index
+        ]
         == proposal.original_text
-    ), f"Invalid source position: {proposal.edit_id}"
+    )
 
     assert proposal.operation == "replace"
     assert proposal.supporting_evidence
-
-    print("Edit ID:", proposal.edit_id)
-    print("Requirement:", proposal.requirement_id)
-    print("Original:", proposal.original_text)
-    print("Proposed:", proposal.proposed_text)
-    print("Evidence:", proposal.supporting_evidence)
-    print("---")
-
-print("PASS: Edit proposal positions validated")
+    assert proposal.proposed_text == "REST APIs using FastAPI"
