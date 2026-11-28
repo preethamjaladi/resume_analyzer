@@ -14,7 +14,7 @@ from fastapi import (
 )
 from fastapi.encoders import jsonable_encoder
 from langgraph.types import Command
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .graph import review_graph, checkpointer
 from .schemas import (
@@ -70,6 +70,7 @@ app = FastAPI(
 )
 
 
+
 class AnalysisRequest(BaseModel):
     resume: str = Field(
         min_length=1,
@@ -81,6 +82,31 @@ class AnalysisRequest(BaseModel):
         max_length=40_000,
     )
 
+    @field_validator(
+        "resume",
+        "job_description",
+    )
+    @classmethod
+    def validate_document(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError(
+                "Document must contain non-whitespace text"
+            )
+
+        # Reject NUL bytes and low-level control characters,
+        # while allowing regular newlines, tabs and Unicode.
+        if any(
+            ord(char) < 32
+            and char not in "\n\r\t"
+            for char in value
+        ):
+            raise ValueError(
+                "Document contains invalid control characters"
+            )
+
+        # Preserve original content for exact evidence matching.
+        return value
+
 
 class ReviewRequest(BaseModel):
     reviews: list[RequirementReview] = Field(
@@ -88,18 +114,40 @@ class ReviewRequest(BaseModel):
         max_length=100,
     )
 
-    additional_information: list[str] = Field(
+    additional_information: list[
+        str
+    ] = Field(
         default_factory=list,
         max_length=20,
     )
 
     approved_for_optimization: bool = False
 
+    @field_validator("additional_information")
+    @classmethod
+    def validate_additional_information(
+        cls,
+        values: list[str],
+    ) -> list[str]:
+        for value in values:
+            if len(value) > 2_000:
+                raise ValueError(
+                    "Additional information entry is too long"
+                )
+
+            if not value.strip():
+                raise ValueError(
+                    "Additional information cannot be blank"
+                )
+
+        return values
+
 
 class EditReviewRequest(BaseModel):
     decisions: list[ResumeEditDecision] = Field(
         max_length=100,
     )
+
 
 
 def graph_config(thread_id: str):
